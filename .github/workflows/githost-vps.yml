@@ -1,0 +1,141 @@
+name: GitHost 5h Auto-Restart VPS
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 */5 * * *'
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: githost-vps-main
+  cancel-in-progress: false
+
+jobs:
+  vps-node:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      GITHOST_CYCLE_MINUTES: "300"
+      GITHOST_LOOP_MINUTES: "295"
+    steps:
+      - name: Checkout VPS Workspace
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Packages & Boot VPS Daemon
+        shell: bash
+        run: |
+          mkdir -p .githost
+          git config user.name "githost-vps[bot]"
+          git config user.email "githost-vps@users.noreply.github.com"
+          sudo apt-get update -qq && sudo apt-get install -y -qq curl jq git htop
+          npm install -g pm2 >/dev/null 2>&1 || true
+          
+          if [ -f startup.sh ]; then
+            chmod +x startup.sh
+            nohup bash startup.sh > vps.log 2>&1 &
+          fi
+          TUNNEL_URL=""
+
+          START_EPOCH=$(date +%s)
+          MAX_SECS=$(( ${GITHOST_LOOP_MINUTES:-295} * 60 ))
+          LAST_CMD_ID=""
+          if [ -f .githost/last_cmd_id ]; then
+            LAST_CMD_ID=$(cat .githost/last_cmd_id)
+          fi
+
+          write_status() {
+            NOW_EPOCH=$(date +%s)
+            ELAPSED=$(( NOW_EPOCH - START_EPOCH ))
+            CPU_CORES=$(nproc 2>/dev/null || echo "2")
+            MEM_STR=$(free -h 2>/dev/null | awk '/Mem:/ {print $3 "/" $2}' || echo "N/A")
+            DISK_STR=$(df -h . 2>/dev/null | awk 'NR==2 {print $3 "/" $2}' || echo "N/A")
+            jq -n \
+              --arg state "online" \
+              --arg run_id "${GITHUB_RUN_ID}" \
+              --arg started_at "$START_EPOCH" \
+              --arg updated_at "$NOW_EPOCH" \
+              --arg elapsed "$ELAPSED" \
+              --arg cycle_mins "${GITHOST_CYCLE_MINUTES}" \
+              --arg cpu "$CPU_CORES" \
+              --arg mem "$MEM_STR" \
+              --arg disk "$DISK_STR" \
+              --arg tunnel "${TUNNEL_URL}" \
+              '{state:$state,run_id:$run_id,started_at:($started_at|tonumber),updated_at:($updated_at|tonumber),elapsed:($elapsed|tonumber),cycle_minutes:($cycle_mins|tonumber),cpu:$cpu,mem:$mem,disk:$disk,tunnel_url:$tunnel}' > .githost/status.json
+          }
+
+          write_status
+          git add .githost/status.json
+          git commit -m "chore(githost): online heartbeat [skip ci]" >/dev/null 2>&1 || true
+          git pull --rebase origin main >/dev/null 2>&1 || true
+          git push origin HEAD:main >/dev/null 2>&1 || true
+
+          TICK=0
+          while true; do
+            NOW_EPOCH=$(date +%s)
+            if [ $(( NOW_EPOCH - START_EPOCH )) -ge "$MAX_SECS" ]; then
+              echo "[GitHost] Reached 295m auto-restart boundary cleanly."
+              break
+            fi
+
+            git fetch origin main --quiet >/dev/null 2>&1 || true
+            if git show origin/main:.githost/inbox.json > /tmp/gh_inbox.json 2>/dev/null; then
+              CMD_ID=$(jq -r '.id // empty' /tmp/gh_inbox.json 2>/dev/null || true)
+              CMD_TEXT=$(jq -r '.cmd // empty' /tmp/gh_inbox.json 2>/dev/null || true)
+              CMD_CWD=$(jq -r '.cwd // "."' /tmp/gh_inbox.json 2>/dev/null || true)
+              if [ -n "$CMD_ID" ] && [ "$CMD_ID" != "$LAST_CMD_ID" ] && [ -n "$CMD_TEXT" ]; then
+                LAST_CMD_ID="$CMD_ID"
+                echo "$LAST_CMD_ID" > .githost/last_cmd_id
+                CMD_OUT=$(cd "$CMD_CWD" 2>/dev/null && timeout 60 bash -c "$CMD_TEXT" 2>&1)
+                CMD_CODE=$?
+                CUR_PWD=$(pwd)
+                OUT_TRIM=$(printf "%s" "$CMD_OUT" | tail -c 32000)
+                jq -n \
+                  --arg id "$CMD_ID" \
+                  --arg cmd "$CMD_TEXT" \
+                  --arg stdout "$OUT_TRIM" \
+                  --arg cwd "$CUR_PWD" \
+                  --arg code "$CMD_CODE" \
+                  --arg ts "$(date +%s)" \
+                  '{id:$id,cmd:$cmd,stdout:$stdout,cwd:$cwd,exit_code:($code|tonumber),finished_at:($ts|tonumber)}' > .githost/outbox.json
+                write_status
+                git add .githost/outbox.json .githost/status.json .githost/last_cmd_id
+                git commit -m "chore(githost): cmd output [skip ci]" >/dev/null 2>&1 || true
+                git pull --rebase origin main >/dev/null 2>&1 || true
+                git push origin HEAD:main >/dev/null 2>&1 || true
+              fi
+            fi
+
+            TICK=$(( TICK + 1 ))
+            if [ $(( TICK % 12 )) -eq 0 ]; then
+              if [ -n "" ] && [ -z "$TUNNEL_URL" ] && [ -f .githost/tunnel.log ]; then
+                TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' .githost/tunnel.log | head -n 1 || true)
+              fi
+              write_status
+              git add .githost/status.json
+              git commit -m "chore(githost): heartbeat [skip ci]" >/dev/null 2>&1 || true
+              git pull --rebase origin main >/dev/null 2>&1 || true
+              git push origin HEAD:main >/dev/null 2>&1 || true
+            fi
+            sleep 4
+          done
+
+      - name: Auto-Restart Handoff
+        if: always() && secrets.GITHOST_PAT != ''
+        shell: bash
+        run: |
+          curl -fsSL -X POST             -H "Authorization: Bearer ${{ secrets.GITHOST_PAT }}"             -H "Accept: application/vnd.github.v3+json"             "https://api.github.com/repos/${{ github.repository }}/actions/workflows/githost-vps.yml/dispatches"             -d '{"ref":"${{ github.ref_name }}"}' || true
