@@ -1,0 +1,12 @@
+{
+  "os": "ubuntu-latest",
+  "restartMins": "300",
+  "tunnelPort": "",
+  "node": "20",
+  "python": "3.11",
+  "apt": "curl jq git htop",
+  "playwright": false,
+  "pm2": true,
+  "keepHistory": true,
+  "envVars": ""
+}
