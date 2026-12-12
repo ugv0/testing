@@ -1,0 +1,34 @@
+name: GitHost Terminal Dispatch
+
+on:
+  workflow_dispatch:
+    inputs:
+      command:
+        description: 'Shell command to execute'
+        required: true
+        type: string
+      working_dir:
+        description: 'Working directory'
+        required: false
+        default: '.'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  exec:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: GITHOST_CMD_OUTPUT
+        shell: bash
+        run: |
+          echo "===GITHOST_BEGIN==="
+          cd "${{ inputs.working_dir }}" 2>/dev/null || true
+          bash -c "${{ inputs.command }}"
+          CODE=$?
+          echo ""
+          echo "===GITHOST_EXIT:$CODE==="
+          exit $CODE
